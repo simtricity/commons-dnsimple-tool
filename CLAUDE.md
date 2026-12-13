@@ -42,8 +42,13 @@ uv tool install --editable .   # global `dnsimple` from this checkout
 - **TXT content arrives quoted** from DNSimple; detection strips the quotes.
 - **Verify writes on the delegated edge nameservers** (`ns1.dnsimple-edge.com` …), not
   `ns1.dnsimple.com`; propagation can lag the API by minutes.
-- **Writes confirm unless `--yes`.** `record-create` is the one command that does not
-  confirm; keep that in mind when scripting it.
+- **Writes confirm unless `--yes`**, `record-create` included (from 0.2.1). Under `--json`
+  without `--yes` a write is refused: `{"ok": false, "confirm_required": true, "plan": …}`,
+  exit 3, nothing sent.
+- **Local reads say how fresh they are.** Every command answering from the database adds
+  `source`, `age_hours`, `stale`, `stale_after_hours` and `last_sync_error` (`freshness.py`;
+  threshold `DNSIMPLE_STALE_HOURS`, default 72) and warns on stderr. `sync` records each
+  attempt in `<state>/data/last_sync.json` (outcome, error kind, HTTP status; no error text).
 
 ## Output contract (`dnsimple_cli/output.py`)
 
@@ -51,7 +56,8 @@ uv tool install --editable .   # global `dnsimple` from this checkout
   mode, stderr under `--json`, plain whenever `NO_COLOR` is set or the stream is not a TTY.
 - Commands print progress with `console.print`, human-only tables with `show()`, and their
   result with `emit({...})` (snake_case keys, as DNSimple sends them). `fail(msg)` for
-  errors. `ask(prompt)` instead of `typer.confirm`: it refuses under `--json` (exit 3).
+  errors. `ask(prompt, plan=…)` instead of `typer.confirm`: it refuses under `--json` (exit 3)
+  and puts the plan in the refusal. `warn()` for cautions, always on stderr.
 - `get_client()` returns a `RecordingClient`, so every API write lands in `changes`
   without each command tracking it. `main()` guarantees exactly one stdout object.
 - Store and print time in UTC (`utcnow()`, `utc_iso()`); 0.1.0's naive local stamps are

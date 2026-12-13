@@ -106,12 +106,34 @@ def fail(message: str, code: int = 1) -> None:
     raise typer.Exit(code)
 
 
-def ask(prompt: str) -> bool:
-    """Confirm a write. Under `--json` there is no one to answer, so refuse: use `--yes`."""
+CONFIRMATION_REQUIRED = "confirmation required: re-run with --yes to apply"
+
+
+def ask(prompt: str, plan: dict[str, Any] | None = None) -> bool:
+    """Confirm a write. Under `--json` there is no one to answer, so refuse: use `--yes`.
+
+    The refusal is `{"ok": false, "confirm_required": true, "error": ..., "plan": ...}` on
+    stdout with exit code 3, so a caller sees what would have been written. Nothing is
+    written.
+    """
     if STATE.json:
-        STATE.last_error = "confirmation required: re-run with --yes to apply"
+        STATE.last_error = CONFIRMATION_REQUIRED
+        if not STATE.emitted:
+            payload: dict[str, Any] = {"ok": False, "confirm_required": True,
+                                       "error": CONFIRMATION_REQUIRED}
+            if plan is not None:
+                payload["plan"] = plan
+            sys.stdout.write(json.dumps(payload, default=_default, ensure_ascii=False) + "\n")
+            sys.stdout.flush()
+            STATE.emitted = True
         raise typer.Exit(EXIT_CONFIRMATION_REQUIRED)
     return typer.confirm(prompt)
+
+
+def warn(message: str) -> None:
+    """A caution for a human, always on stderr (never in the `--json` stdout object)."""
+    sys.stderr.write(message + "\n")
+    sys.stderr.flush()
 
 
 def record_change(op: str, **fields: Any) -> None:
