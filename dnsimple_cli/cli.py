@@ -12,6 +12,7 @@ from rich.table import Table
 
 from dnsimple_cli.api import DNSimpleClient, DNSimpleAPIError
 from dnsimple_cli.models import DomainTransfer
+from dnsimple_cli import freshness
 from dnsimple_cli.output import (
     ask,
     console,
@@ -21,6 +22,7 @@ from dnsimple_cli.output import (
     show,
     utc_iso,
     utcnow,
+    warn,
 )
 from dnsimple_cli.storage import Storage, get_state_dir, process_api_data
 
@@ -213,15 +215,30 @@ def require_sync() -> Storage:
     storage = Storage()
     metadata = storage.get_metadata()
     if not metadata:
-        console.print("[yellow]No sync data found. Run 'dnsimple sync' first.[/yellow]")
         storage.close()
-        raise typer.Exit(1)
+        err = freshness.last_sync_error()
+        reason = " " + freshness.describe_error(err) if err else ""
+        fail(f"No sync data found. Run 'dnsimple sync' first.{reason}")
+    assert metadata is not None
     return storage
 
 
 def _synced_at(storage: Storage) -> str | None:
     meta = storage.get_metadata()
     return utc_iso(meta.synced_at) if meta else None
+
+
+def _local(storage: Storage) -> dict[str, Any]:
+    """Freshness fields for a local read (source, age, stale, last sync error).
+
+    Prints a warning on stderr when the copy is stale or the last sync failed. Makes no
+    network call.
+    """
+    meta = storage.get_metadata()
+    fields = freshness.local_fields(meta.synced_at if meta else None)
+    for line in freshness.warnings(fields):
+        warn(line)
+    return fields
 
 
 # =============================================================================
@@ -281,10 +298,12 @@ def sync(
 
             result["synced_at"] = _synced_at(storage)
             storage.close()
+            freshness.record_sync_attempt(ok=True)
             console.print(f"Synced at: {result['synced_at']}")
             emit(result)
 
     except DNSimpleAPIError as e:
+        freshness.record_sync_attempt(ok=False, status_code=e.status_code)
         console.print(f"[red]API Error:[/red] {e.message}")
         raise typer.Exit(1)
 
@@ -454,6 +473,7 @@ def domains(
     try:
         domain_list = storage.load_domains(include_subdomains=all_domains)
         metadata = storage.get_metadata()
+        local = _local(storage)
 
         table = Table(title="Domains")
         table.add_column("Domain", style="cyan")
@@ -481,7 +501,7 @@ def domains(
             if not all_domains:
                 console.print("[dim]Use --all to include subdomains[/dim]")
         emit({
-            "synced_at": utc_iso(metadata.synced_at) if metadata else None,
+            **local,
             "domains": [
                 {
                     "name": d.name,
@@ -555,7 +575,7 @@ def domain(domain_name: str):
 
         console.print()
         emit({
-            "synced_at": _synced_at(storage),
+            **_local(storage),
             "domain": dom.model_dump(mode="json", exclude={"records"}),
             "record_count": len(dom.records),
             "subdomains": [sub.name for sub in subdomains],
@@ -590,7 +610,7 @@ def services():
 
         show(table)
         emit({
-            "synced_at": _synced_at(storage),
+            **_local(storage),
             "services": [
                 {"domain": d.name, "provider": x.provider, "type": x.service_type,
                  "record": x.record_name}
@@ -627,7 +647,7 @@ def apps():
 
         show(table)
         emit({
-            "synced_at": _synced_at(storage),
+            **_local(storage),
             "apps": [
                 {"domain": d.name, "subdomain": a.subdomain, "provider": a.provider,
                  "target": a.target}
@@ -699,7 +719,7 @@ def email(
 
             show(table)
 
-        data: dict[str, Any] = {"synced_at": _synced_at(storage)}
+        data: dict[str, Any] = {**_local(storage)}
         ordered = sorted(domain_list, key=lambda d: d.name)
         if mx_only:
             data["mx"] = [
@@ -730,7 +750,8 @@ def records(domain_name: str):
             fail(f"Domain '{domain_name}' not found. Run 'dnsimple sync' if it is new.")
             return
 
-        synced = _synced_at(storage)
+        local = _local(storage)
+        synced = local["synced_at"]
         table = Table(title=f"Records for {domain_name}")
         table.add_column("ID", justify="right", style="dim")
         table.add_column("Name", style="cyan")
@@ -756,7 +777,7 @@ def records(domain_name: str):
         console.print(f"[dim]Synced at: {synced}. Use the ID with record-update / record-delete.[/dim]")
         emit({
             "domain": domain_name,
-            "synced_at": synced,
+            **local,
             "records": [
                 {"id": r.id, "name": r.name, "type": r.type, "content": r.content,
                  "ttl": r.ttl, "priority": r.priority}
@@ -779,12 +800,13 @@ def report():
 
     # Check for sync data first
     storage = require_sync()
+    local = _local(storage)
     storage.close()
 
     try:
         output_path = generate_report()
         console.print(f"\n[green]Report generated:[/green] {output_path}")
-        emit({"path": str(output_path)})
+        emit({"path": str(output_path), **local})
     except ReportError as e:
         console.print(f"[red]Error:[/red] {e}")
         raise typer.Exit(1)
@@ -2008,15 +2030,32 @@ def record_create(
     priority: Annotated[
         int | None, typer.Option("--priority", help="Priority (for MX/SRV)")
     ] = None,
+    yes: Annotated[
+        bool, typer.Option("--yes", "-y", help="Skip confirmation")
+    ] = False,
 ):
-    """Create a single DNS record."""
+    """Create a single DNS record. Shows the record and asks first unless --yes."""
+    name_display = "@" if name == "" else name
+    plan = {"zone": zone, "type": record_type, "name": name, "content": content,
+            "ttl": ttl, "priority": priority}
+
+    console.print("\n[bold]Record to create:[/bold]")
+    console.print(f"  Zone:     {zone}")
+    console.print(f"  Type:     {record_type}")
+    console.print(f"  Name:     {name_display}")
+    console.print(f"  Content:  {content}")
+    console.print(f"  TTL:      {ttl}")
+    if priority is not None:
+        console.print(f"  Priority: {priority}")
+
+    if not yes:
+        console.print()
+        if not ask("Create this record?", plan=plan):
+            console.print("[yellow]Creation cancelled.[/yellow]")
+            raise typer.Exit(0)
+
     try:
         with get_client() as client:
-            name_display = "@" if name == "" else name
-            console.print(
-                f"Creating {record_type} record: {name_display} → {content}"
-            )
-
             result = client.create_record(
                 zone=zone,
                 record_type=record_type,
@@ -2032,6 +2071,7 @@ def record_create(
             storage = Storage()
             _sync_zone(client, storage, zone)
             storage.close()
+            emit({"record": {**plan, "id": result.get("id")}})
 
     except DNSimpleAPIError as e:
         console.print(f"[red]API Error:[/red] {e.message}")
@@ -2077,7 +2117,9 @@ def record_delete(
 
             if not yes:
                 console.print()
-                confirmed = ask("Delete this record?")
+                confirmed = ask("Delete this record?", plan={
+                    "zone": zone, "id": record_id, "type": target["type"],
+                    "name": target["name"], "content": target["content"]})
                 if not confirmed:
                     console.print("[yellow]Deletion cancelled.[/yellow]")
                     raise typer.Exit(0)
@@ -2162,7 +2204,11 @@ def record_update(
 
             if not yes:
                 console.print()
-                if not ask("Apply this update?"):
+                changes = {"content": content, "ttl": ttl, "priority": priority}
+                plan = {"zone": zone, "id": record_id, "type": target["type"],
+                        "name": target["name"],
+                        "changes": {k: v for k, v in changes.items() if v is not None}}
+                if not ask("Apply this update?", plan=plan):
                     console.print("[yellow]Update cancelled.[/yellow]")
                     raise typer.Exit(0)
 
@@ -2297,6 +2343,7 @@ def delegation_audit():
     """
     with Storage() as storage:
         domains = [d.name for d in storage.load_domains(include_subdomains=False)]
+        local = _local(storage)
 
     if not domains:
         console.print(
@@ -2351,6 +2398,7 @@ def delegation_audit():
             "\n[dim]To flip:[/dim] dnsimple nameservers-set <domain> --dnsimple"
         )
     emit({
+        **local,
         "on_dnsimple": on_dnsimple,
         "elsewhere": [{"domain": d, "nameservers": n} for d, n in elsewhere],
         "skipped": [{"domain": d, "reason": r} for d, r in not_registered],
@@ -2371,7 +2419,8 @@ def health(
             return
 
         report = run_health_check(dom.name, dom.records)
-        synced = _synced_at(storage)
+        local = _local(storage)
+        synced = local["synced_at"]
 
     # Status styling
     status_style = {
@@ -2413,7 +2462,7 @@ def health(
     console.print(f"  [dim]From synced data, synced at {synced}[/dim]")
     emit({
         "domain": report.domain,
-        "synced_at": synced,
+        **local,
         "mail_mode": report.mail_mode,
         "summary": {"pass": report.pass_count, "warn": report.warn_count,
                     "fail": report.fail_count},

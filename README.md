@@ -6,6 +6,9 @@ set up common record sets safely, move domains in from other registrars, and pro
 HTML audit report.
 
 > Unofficial. Not affiliated with or endorsed by DNSimple. © Simtricity Limited, MIT.
+>
+> Provided as-is under the MIT licence. There is no support, and issues and pull requests
+> may go unanswered. See the [changelog](CHANGELOG.md).
 
 **Who it's for:** anyone looking after more than a handful of domains in DNSimple who wants
 more than the API client gives them. DNSimple's official libraries
@@ -17,7 +20,7 @@ templated record sets and registrar housekeeping.
 ## Install
 
 ```bash
-uv tool install git+https://github.com/simtricity/commons-dnsimple-tool   # global `dnsimple` command
+uv tool install git+https://github.com/simtricity/commons-dnsimple-tool@v0.2.1   # global `dnsimple` command, pinned
 # or, from a checkout (editable, picks up code changes):
 uv tool install --editable .
 ```
@@ -33,6 +36,7 @@ Everything the tool keeps lives in one **state directory**, never in the current
 | `~/.simt/dnsimple/` | default state dir; override with `DNSIMPLE_STATE_DIR` |
 | `<state>/dnsimple.env` | credentials (mode 0600) |
 | `<state>/data/db.json` | local database written by `sync` |
+| `<state>/data/last_sync.json` | outcome of the last `sync` attempt (no error text, no token) |
 | `<state>/data/report-recommendations.json` | input for `report` (see below) |
 | `<state>/reports/` | generated HTML reports |
 
@@ -42,6 +46,12 @@ Everything the tool keeps lives in one **state directory**, never in the current
 DNSIMPLE_ACCOUNT_ID=12345
 DNSIMPLE_ACCESS_TOKEN=<token>
 ```
+
+**Which token.** A read-only account token, scoped to the one account, is enough for `sync`
+and every read command (`domains`, `records`, `health`, `report` and the rest). Create one
+under the account's settings in DNSimple. A *user* token reaches every account the user
+belongs to, and a read-write token can change records: use those only on a machine where
+you run the write commands.
 
 Variables already in the environment win, so `doppler run -- dnsimple …` works unchanged.
 If `<state>/dnsimple.env` does not exist, `./.env` in the current directory is read instead.
@@ -69,9 +79,8 @@ includes and DKIM).
 
 ### Record sets and edits
 
-Every command below that writes shows the change and asks for confirmation; `--yes` skips
-the prompt. **`record-create` is the exception: it writes immediately.** (So is
-`nameservers-set --yes`, by definition.)
+Every command below that writes shows the change and asks for confirmation, `record-create`
+included; `--yes` (or `-y`) skips the prompt.
 
 ```bash
 dnsimple email-setup example.com --provider google       # Google Workspace MX + SPF
@@ -135,12 +144,25 @@ progress and tables go to stderr.
 
 - Success: `{"ok": true, ...}`. Keys follow DNSimple's snake_case.
 - Failure: `{"ok": false, "error": "..."}` with a non-zero exit (usage errors exit 2).
-- A write that would ask for confirmation refuses under `--json` with exit 3 and
-  `"confirmation required: re-run with --yes to apply"`. Writes that do run include a
+- A write that would ask for confirmation writes nothing under `--json` without `--yes`. It
+  exits 3 with `{"ok": false, "confirm_required": true, "error": "confirmation required:
+  re-run with --yes to apply", "plan": {...}}`, where `plan` is what would have been sent
+  (for `record-create`, `record-update` and `record-delete`). Writes that do run include a
   `changes` list: one entry per record created, updated or deleted, delegation changed or
   transfer started or cancelled.
-- Timestamps are UTC, `YYYY-MM-DDTHH:MM:SSZ`. Commands that read synced data include
-  `synced_at`, the time of the last successful `sync` (refreshed even when nothing changed).
+- Timestamps are UTC, `YYYY-MM-DDTHH:MM:SSZ`.
+- Commands that answer from the local database (`domains`, `domain`, `records`, `services`,
+  `apps`, `email`, `health`, `report`, and the domain list of `delegation-audit`) make no
+  network call and say how fresh the answer is:
+  - `"source": "local"`, `synced_at` (the last successful `sync`, refreshed even when
+    nothing changed) and `age_hours`;
+  - `"stale": true` once the copy is `stale_after_hours` old (default 72, set with
+    `DNSIMPLE_STALE_HOURS`), with a warning on stderr;
+  - `last_sync_error`, when the last `sync` attempt failed: `{"at", "kind", "status"}`,
+    where `kind` is `auth`, `rate_limit`, `http` or `network`. A failed authentication is
+    also a warning on stderr. `null` when the last attempt succeeded.
+
+  A local read still answers `"ok": true`; these fields carry the caution.
 
 ```bash
 dnsimple records example.com --json | jq '.records[] | select(.type=="TXT") | {id, name, content}'
@@ -159,7 +181,7 @@ authoritative for delegated zones). Edge propagation can lag a few minutes behin
 
 ```bash
 uv sync
-uv run pytest        # offline: boundary, state resolution, record generators
+uv run pytest        # offline: boundary, state, record generators, JSON contract, confirmation, freshness
 ```
 
 ## Licence
