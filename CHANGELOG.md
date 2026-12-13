@@ -1,6 +1,32 @@
 # Changelog
 
-## 0.2.0 — unreleased
+## 0.2.1 — unreleased
+
+### Fixed
+
+- **`record-create` confirms before writing**, like every other write. It shows the record
+  (zone, name, type, content, TTL, priority) and asks; `--yes` / `-y` skips the prompt.
+  Under `--json` without `--yes` it writes nothing and exits 3 with
+  `{"ok": false, "confirm_required": true, "plan": {...}}`. *Scripts that called
+  `record-create` without `--yes` must now pass it.*
+- **Local reads no longer hide a stale copy or a dead token.** `domains`, `domain`,
+  `records`, `services`, `apps`, `email`, `health`, `report` and `delegation-audit` add
+  `source`, `age_hours`, `stale`, `stale_after_hours` and `last_sync_error` to their
+  `--json` result, and warn on stderr when the copy is older than 72 hours
+  (`DNSIMPLE_STALE_HOURS`) or the last `sync` failed. `sync` records each attempt in
+  `<state>/data/last_sync.json`, so an expired or revoked token shows up on the next read.
+  Local reads still make no network call and still answer `"ok": true`.
+- The `--json` refusal from `record-update` and `record-delete` now carries
+  `confirm_required` and the `plan` too.
+
+### Changed
+
+- The install line is pinned: `uv tool install
+  git+https://github.com/simtricity/commons-dnsimple-tool@v0.2.1`.
+- README: which DNSimple token is enough (a read-only account token for `sync` and every
+  read command), and the as-is, no-support line.
+
+## 0.2.0 — 2026-09-28
 
 Agent-friendly output and fixes found while building a Claude skill on the CLI.
 
